@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Vault Chat — Encrypted P2P</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #0a0f0a;
+      color: #b0ffb0;
+      font-family: 'Courier New', monospace;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    #container {
+      width: 90%;
+      max-width: 600px;
+      background: #0d1a0d;
+      border: 1px solid #1f401f;
+      border-radius: 4px;
+      padding: 20px;
+    }
+    h1 {
+      color: #2eff2e;
+      text-align: center;
+      margin-bottom: 15px;
+      font-size: 1.3rem;
+      letter-spacing: 2px;
+    }
+    .status {
+      text-align: center;
+      font-size: 0.85rem;
+      margin-bottom: 10px;
+      color: #6aff6a;
+    }
+    #messages {
+      height: 300px;
+      overflow-y: auto;
+      border: 1px solid #1f401f;
+      padding: 10px;
+      margin-bottom: 10px;
+      background: #050d05;
+      border-radius: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg {
+      margin-bottom: 5px;
+    }
+    .msg.system {
+      color: #888;
+      font-style: italic;
+    }
+    .msg.self {
+      color: #6aff6a;
+    }
+    .msg.peer {
+      color: #4aff4a;
+    }
+    .input-area {
+      display: flex;
+      gap: 10px;
+    }
+    #messageInput, #passphraseInput {
+      flex: 1;
+      padding: 8px;
+      background: #050d05;
+      border: 1px solid #1f401f;
+      color: #b0ffb0;
+      font-family: inherit;
+      border-radius: 4px;
+      outline: none;
+    }
+    button {
+      background: #0d1a0d;
+      border: 1px solid #2eff2e;
+      color: #2eff2e;
+      padding: 8px 15px;
+      cursor: pointer;
+      border-radius: 4px;
+      font-family: inherit;
+      font-weight: bold;
+      transition: 0.2s;
+    }
+    button:hover {
+      background: #1f401f;
+      color: #000;
+    }
+    #fileInput {
+      display: none;
+    }
+    .file-label {
+      background: #0d1a0d;
+      border: 1px solid #2eff2e;
+      color: #2eff2e;
+      padding: 8px 15px;
+      cursor: pointer;
+      border-radius: 4px;
+      font-family: inherit;
+      font-weight: bold;
+      display: inline-block;
+      margin-right: 5px;
+    }
+    .toolbar {
+      margin-bottom: 10px;
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .room-info {
+      font-size: 0.75rem;
+      color: #5a5;
+      text-align: center;
+      margin-bottom: 5px;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+<div id="container">
+  <h1>VAULT CHAT</h1>
+  <div class="status" id="status">⚫ Disconnected</div>
+  <div class="room-info">Your pair must enter the <strong>exact same passphrase</strong> to connect.</div>
+  <div id="messages"></div>
+  <div class="toolbar">
+    <input type="text" id="passphraseInput" placeholder="Shared passphrase" />
+    <button id="joinBtn">Join Room</button>
+    <label class="file-label" for="fileInput">📎 Attach</label>
+    <input type="file" id="fileInput" />
+    <button id="clearBtn">Clear Chat</button>
+  </div>
+  <div class="input-area">
+    <input type="text" id="messageInput" placeholder="Type message..." disabled />
+    <button id="sendBtn" disabled>Send</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/trystero@0.20.0/dist/trystero.min.js"></script>
+<script>
+  (async () => {
+    const status = document.getElementById('status');
+    const messagesDiv = document.getElementById('messages');
+    const passphraseInput = document.getElementById('passphraseInput');
+    const joinBtn = document.getElementById('joinBtn');
+    const messageInput = document.getElementById('messageInput');
+    const sendBtn = document.getElementById('sendBtn');
+    const fileInput = document.getElementById('fileInput');
+    const clearBtn = document.getElementById('clearBtn');
+
+    let room = null;
+    let sendPeer = null;
+    let receivePeer = null;
+    let encryptionKey = null;
+    let connected = false;
+
+    // Generate a display fingerprint from passphrase
+    const hashString = async (str) => {
+      const encoder = new TextEncoder();
+      const data = encoder.encode(str);
+      const hash = await crypto.subtle.digest('SHA-256', data);
+      return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2,'0')).join('');
+    };
+
+    const deriveKey = async (passphrase) => {
+      const enc = new TextEncoder();
+      const keyMaterial = await crypto.subtle.importKey(
+        'raw', enc.encode(passphrase), { name: 'PBKDF2' }, false, ['deriveKey']
+      );
+      return crypto.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: enc.encode('vault-chat-salt'),
+          iterations: 100000,
+          hash: 'SHA-256'
+        },
+        keyMaterial,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+    };
+
+    const encryptMessage = async (plainText) => {
+      if (!encryptionKey) return plainText; // fallback (should not happen)
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const enc = new TextEncoder();
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        encryptionKey,
+        enc.encode(plainText)
+      );
+      const combined = new Uint8Array(iv.length + ciphertext.byteLength);
+      combined.set(iv);
+      combined.set(new Uint8Array(ciphertext), iv.length);
+      return btoa(String.fromCharCode(...combined));
+    };
+
+    const decryptMessage = async (cipherB64) => {
+      if (!encryptionKey) return '[Encrypted]';
+      try {
+        const combined = Uint8Array.from(atob(cipherB64), c => c.charCodeAt(0));
+        const iv = combined.slice(0, 12);
+        const data = combined.slice(12);
+        const decrypted = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv },
+          encryptionKey,
+          data
+        );
+        return new TextDecoder().decode(decrypted);
+      } catch (e) {
+        return '[Decryption failed]';
+      }
+    };
+
+    const addMessage = (text, type = 'system') => {
+      const div = document.createElement('div');
+      div.className = `msg ${type}`;
+      div.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
+      messagesDiv.appendChild(div);
+      messagesDiv.scrollTop = messagesDiv.scrollHeight;
+      // Save to localStorage
+      let history = JSON.parse(localStorage.getItem('vault_chat_history') || '[]');
+      history.push({ text, type, time: Date.now() });
+      localStorage.setItem('vault_chat_history', JSON.stringify(history));
+    };
+
+    const loadHistory = () => {
+      let history = JSON.parse(localStorage.getItem('vault_chat_history') || '[]');
+      history.forEach(({ text, type }) => {
+        const div = document.createElement('div');
+        div.className = `msg ${type}`;
+        div.textContent = `[${new Date(text.time).toLocaleTimeString()}] ${text}`;
+        messagesDiv.appendChild(div);
+      });
+      if(history.length) messagesDiv.scrollTop = messagesDiv.scrollHeight;
+    };
+
+    const clearHistory = () => {
+      localStorage.removeItem('vault_chat_history');
+      messagesDiv.innerHTML = '';
+      addMessage('Chat cleared.', 'system');
+    };
+
+    const handleConnection = async (passphrase) => {
+      if (room) room.leave();
+      status.textContent = '🟡 Connecting...';
+      addMessage('Searching for peer...', 'system');
+
+      const roomHash = await hashString(passphrase);
+      room = trystero.joinRoom({ appId: `vault-chat-${roomHash}` }, 'torrent');
+
+      // derive encryption key from passphrase
+      encryptionKey = await deriveKey(passphrase);
+
+      room.onPeerJoin(async (peerId) => {
+        sendPeer = room.makeAction('message');
+        receivePeer = room.makeAction('file');
+        connected = true;
+        status.textContent = '🟢 Connected (encrypted)';
+        addMessage('Peer joined. You can chat now.', 'system');
+        messageInput.disabled = false;
+        sendBtn.disabled = false;
+        fileInput.disabled = false;
+
+        // Set up incoming message handler
+        receivePeer.onMsg(async (data, peer) => {
+          if (typeof data === 'string') {
+            const decrypted = await decryptMessage(data);
+            addMessage(decrypted, 'peer');
+          } else if (data instanceof Uint8Array) {
+            // file received
+            const blob = new Blob([data], { type: 'application/octet-stream' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'received_file';
+            a.textContent = '📎 Download received file';
+            const div = document.createElement('div');
+            div.className = 'msg peer';
+            div.appendChild(a);
+            messagesDiv.appendChild(div);
+            messagesDiv.scrollTop = messagesDiv.scrollHeight;
+            // Save to history as simple note
+            let history = JSON.parse(localStorage.getItem('vault_chat_history') || '[]');
+            history.push({ text: 'File received.', type: 'peer', time: Date.now() });
+            localStorage.setItem('vault_chat_history', JSON.stringify(history));
+          }
+        });
+      });
+
+      room.onPeerLeave((peerId) => {
+        connected = false;
+        status.textContent = '🟠 Peer left. Waiting...';
+        addMessage('Peer disconnected.', 'system');
+        messageInput.disabled = true;
+        sendBtn.disabled = true;
+      });
+    };
+
+    joinBtn.addEventListener('click', async () => {
+      const passphrase = passphraseInput.value.trim();
+      if (!passphrase) {
+        addMessage('Enter a shared passphrase first.', 'system');
+        return;
+      }
+      await handleConnection(passphrase);
+    });
+
+    sendBtn.addEventListener('click', async () => {
+      const msg = messageInput.value.trim();
+      if (!msg || !sendPeer) return;
+      const encrypted = await encryptMessage(msg);
+      sendPeer.send(encrypted);
+      addMessage(msg, 'self');
+      messageInput.value = '';
+    });
+
+    messageInput.addEventListener('keypress', (e) => {
+      if (e.key === 'Enter') sendBtn.click();
+    });
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      if (!file || !sendPeer) return;
+      const buffer = await file.arrayBuffer();
+      sendPeer.send(new Uint8Array(buffer));
+      addMessage(`📎 Sent file: ${file.name}`, 'self');
+      fileInput.value = '';
+    });
+
+    clearBtn.addEventListener('click', clearHistory);
+
+    loadHistory();
+  })();
+</script>
+</body>
+</html>
